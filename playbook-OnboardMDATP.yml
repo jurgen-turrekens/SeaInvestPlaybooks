@@ -1,0 +1,187 @@
+---
+# playbook-OnboardMDATP.yml
+#
+# Installs and onboards Microsoft Defender for Endpoint (mdatp) on Linux using
+# Microsoft's mde_installer.sh.
+#
+# Requirements:
+#   - The onboarding script from the Defender portal is ALREADY on the host
+#     (Settings > Endpoints > Onboarding > Linux Server > Local Script (Python)).
+#     Copy it there yourself (scp), default location:
+#       /root/mde/MicrosoftDefenderATPOnboardingLinuxServer.py
+#     NEVER commit this file to the repo: it contains tenant onboarding data.
+#   - Sea-Invest Root CA trusted on the host (run playbook-CertificateChain.yml first)
+#   - No-decrypt rule on the Palo Alto for the MDE cloud endpoints
+#
+# Usage:
+#   ansible-playbook -i inventory playbook-OnboardMDATP.yml
+#   optional: -e mde_onboarding_path=/some/other/path.py
+#             -e mde_remove_onboarding_after=false
+#             -e mdatp_version=101.25xxx.xxxx -e mde_tag_group=Servers -e mde_passive_mode=true
+
+- name: Install and onboard Microsoft Defender for Endpoint (Linux)
+  hosts: all
+  become: true
+  gather_facts: true
+
+  vars:
+    mde_channel: prod
+    mdatp_version: ""                 # empty = latest
+    mde_passive_mode: false
+    mde_tag_group: ""                 # sets GROUP tag in the portal if not empty
+    force_reinstall: false
+    mde_workdir: /tmp/mde_install
+    mde_installer_url: https://raw.githubusercontent.com/microsoft/mdatp-xplat/master/linux/installation/mde_installer.sh
+    mde_onboarding_path: /root/mde/MicrosoftDefenderATPOnboardingLinuxServer.py   # pre-staged on the host
+    mde_remove_onboarding_after: true   # delete the staged script after a successful onboard
+    cert_check_urls:
+      - https://raw.githubusercontent.com/
+      - https://packages.microsoft.com/
+
+  tasks:
+    # ---------------------------------------------------------------- state
+    - name: Check whether MDE is already installed and onboarded
+      ansible.builtin.command: mdatp health --field licensed
+      register: mde_licensed_pre
+      changed_when: false
+      failed_when: false
+
+    - name: Already onboarded, skipping host
+      ansible.builtin.meta: end_host
+      when:
+        - mde_licensed_pre.rc == 0
+        - mde_licensed_pre.stdout | trim == 'true'
+        - not (force_reinstall | bool)
+
+    # ------------------------------------------------------ onboarding file
+    - name: Check that the onboarding script has been staged on the host
+      ansible.builtin.stat:
+        path: "{{ mde_onboarding_path }}"
+      register: mde_onboarding_stat
+
+    - name: Stop if the onboarding script is missing
+      ansible.builtin.fail:
+        msg: >-
+          Onboarding script not found at {{ mde_onboarding_path }}.
+          Copy MicrosoftDefenderATPOnboardingLinuxServer.py from the onboarding
+          package onto this host (e.g. scp to {{ mde_onboarding_path }}), or pass
+          -e mde_onboarding_path=<path>.
+      when: not mde_onboarding_stat.stat.exists
+
+    - name: Restrict permissions on the staged onboarding script
+      ansible.builtin.file:
+        path: "{{ mde_onboarding_path }}"
+        owner: root
+        group: root
+        mode: "0600"
+
+    # ----------------------------------------------------------- cert chain
+    - name: Ensure curl is present
+      ansible.builtin.package:
+        name: curl
+        state: present
+
+    - name: Check that HTTPS to download sources verifies (cert chain trusted)
+      ansible.builtin.command: "curl -sS -o /dev/null {{ item }}"
+      loop: "{{ cert_check_urls }}"
+      register: cert_checks
+      changed_when: false
+      failed_when: false
+
+    - name: Stop if the certificate chain is not trusted
+      ansible.builtin.fail:
+        msg: >-
+          HTTPS verification failed for {{ item.item }} (curl rc={{ item.rc }}):
+          {{ item.stderr }}.
+          {% if item.rc == 60 %}Run playbook-CertificateChain.yml on this host first.{% endif %}
+      loop: "{{ cert_checks.results }}"
+      loop_control:
+        label: "{{ item.item }}"
+      when: item.rc != 0
+
+    # -------------------------------------------------------------- install
+    - name: Install and onboard
+      block:
+        - name: Create work directory
+          ansible.builtin.file:
+            path: "{{ mde_workdir }}"
+            state: directory
+            owner: root
+            group: root
+            mode: "0700"
+
+        - name: Download mde_installer.sh
+          ansible.builtin.get_url:
+            url: "{{ mde_installer_url }}"
+            dest: "{{ mde_workdir }}/mde_installer.sh"
+            mode: "0700"
+            validate_certs: true
+
+        - name: Build installer arguments
+          ansible.builtin.set_fact:
+            mde_argv: >-
+              {{ [mde_workdir ~ '/mde_installer.sh',
+                  '--install',
+                  '--channel', mde_channel,
+                  '--onboard', mde_onboarding_path,
+                  '--pre-req', '-y']
+                 + (['--mdatp', mdatp_version] if mdatp_version | length > 0 else [])
+                 + (['--passive-mode'] if mde_passive_mode | bool else [])
+                 + (['--tag', 'GROUP', mde_tag_group] if mde_tag_group | length > 0 else []) }}
+
+        - name: Run mde_installer.sh
+          ansible.builtin.command:
+            argv: "{{ mde_argv }}"
+            chdir: "{{ mde_workdir }}"
+          register: mde_install
+          changed_when: true
+
+        - name: Installer output
+          ansible.builtin.debug:
+            var: mde_install.stdout_lines
+
+      always:
+        - name: Remove work directory (installer)
+          ansible.builtin.file:
+            path: "{{ mde_workdir }}"
+            state: absent
+
+    # --------------------------------------------------------------- verify
+    - name: Wait until MDE reports licensed (onboarded)
+      ansible.builtin.command: mdatp health --field licensed
+      register: mde_licensed
+      changed_when: false
+      until: mde_licensed.stdout | trim == 'true'
+      retries: 12
+      delay: 10
+
+    - name: Check MDE health
+      ansible.builtin.command: mdatp health --field healthy
+      register: mde_healthy
+      changed_when: false
+      until: mde_healthy.stdout | trim == 'true'
+      retries: 12
+      delay: 10
+      failed_when: false
+
+    - name: Run MDE connectivity test
+      ansible.builtin.command: mdatp connectivity test
+      register: mde_conn
+      changed_when: false
+      failed_when: >-
+        mde_conn.rc != 0
+        or 'ERROR' in mde_conn.stdout
+        or 'FAIL' in mde_conn.stdout
+
+    - name: Remove the staged onboarding script after successful onboarding
+      ansible.builtin.file:
+        path: "{{ mde_onboarding_path }}"
+        state: absent
+      when: mde_remove_onboarding_after | bool
+
+    - name: Summary
+      ansible.builtin.debug:
+        msg:
+          - "licensed: {{ mde_licensed.stdout | trim }}"
+          - "healthy:  {{ mde_healthy.stdout | trim }}"
+          - "connectivity: OK"
