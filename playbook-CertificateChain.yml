@@ -1,0 +1,198 @@
+---
+# playbook-CertificateChain.yml
+#
+# Captures the certificate chain presented by the Palo Alto SSL forward proxy,
+# picks out the self-signed Sea-Invest Root CA, verifies its fingerprint and
+# installs it in the system trust store (Debian/Ubuntu and RHEL family).
+#
+# Chain as presented by the firewall:
+#   <site> -> SI-PA-Forward-Trust -> Sea-Invest Issuing CA01 -> Sea-Invest Root CA
+#
+# Usage:
+#   ansible-playbook -i inventory playbook-CertificateChain.yml \
+#     -e expected_root_sha1=AA:BB:CC:...
+#
+# Set expected_root_sha1 (thumbprint from certlm.msc -> Trusted Root -> Sea-Invest Root CA).
+# Colons/case don't matter. Without it the playbook refuses to install unless
+# allow_unverified_root=true is passed explicitly.
+
+- name: Install Sea-Invest Root CA (Palo Alto forward-trust chain)
+  hosts: all
+  become: true
+  gather_facts: true
+
+  vars:
+    probe_host: raw.githubusercontent.com
+    root_ca_cn: "Sea-Invest Root CA"
+    root_ca_filename: sea-invest-root-ca.crt
+    expected_root_sha1: ""          # set this per run / in group_vars
+    allow_unverified_root: false
+    force_install: false            # install even if HTTPS already verifies
+    chain_workdir: /tmp/cachain
+
+  handlers:
+    - name: update-ca-certificates
+      ansible.builtin.command: update-ca-certificates
+      changed_when: true
+
+    - name: update-ca-trust
+      ansible.builtin.command: update-ca-trust
+      changed_when: true
+
+  tasks:
+    - name: Ensure openssl and curl are present
+      ansible.builtin.package:
+        name:
+          - openssl
+          - curl
+          - ca-certificates
+        state: present
+
+    - name: Test whether HTTPS to the probe host already verifies
+      ansible.builtin.command: "curl -sS -o /dev/null https://{{ probe_host }}/"
+      register: pre_check
+      changed_when: false
+      failed_when: false
+
+    - name: Nothing to do, chain is already trusted
+      ansible.builtin.meta: end_host
+      when:
+        - pre_check.rc == 0
+        - not (force_install | bool)
+
+    - name: Fail early if the error is not a certificate problem
+      ansible.builtin.fail:
+        msg: >-
+          curl to {{ probe_host }} failed with rc={{ pre_check.rc }} (not a
+          certificate error): {{ pre_check.stderr }}. Check DNS/routing/firewall first.
+      when:
+        - pre_check.rc != 0
+        - pre_check.rc not in [35, 51, 58, 60, 77]
+
+    - name: Capture, verify and install the root CA
+      block:
+        - name: Create work directory
+          ansible.builtin.file:
+            path: "{{ chain_workdir }}"
+            state: directory
+            mode: "0700"
+
+        - name: Capture presented certificate chain into chain-N.pem files
+          ansible.builtin.shell: |
+            set -o pipefail
+            rm -f chain-*.pem
+            openssl s_client -connect {{ probe_host }}:443 \
+              -servername {{ probe_host }} -showcerts </dev/null 2>/dev/null \
+              | awk '/BEGIN CERT/{n++; p=1} p{print > ("chain-" n ".pem")} /END CERT/{p=0; close("chain-" n ".pem")}'
+            ls chain-*.pem
+          args:
+            chdir: "{{ chain_workdir }}"
+            executable: /bin/bash
+          register: chain_files
+          changed_when: false
+
+        - name: Show subject/issuer of each captured certificate
+          ansible.builtin.shell: |
+            for f in chain-*.pem; do
+              echo "== $f"
+              openssl x509 -in "$f" -noout -subject -issuer
+            done
+          args:
+            chdir: "{{ chain_workdir }}"
+            executable: /bin/bash
+          register: chain_info
+          changed_when: false
+
+        - name: Print chain
+          ansible.builtin.debug:
+            var: chain_info.stdout_lines
+
+        - name: Locate the self-signed root matching CN={{ root_ca_cn }}
+          ansible.builtin.shell: |
+            for f in chain-*.pem; do
+              s=$(openssl x509 -in "$f" -noout -subject -nameopt RFC2253 | sed 's/^subject=//')
+              i=$(openssl x509 -in "$f" -noout -issuer  -nameopt RFC2253 | sed 's/^issuer=//')
+              if [ "$s" = "$i" ] && echo "$s" | grep -q "CN={{ root_ca_cn }}"; then
+                echo "{{ chain_workdir }}/$f"
+                exit 0
+              fi
+            done
+            exit 1
+          args:
+            chdir: "{{ chain_workdir }}"
+            executable: /bin/bash
+          register: root_file
+          changed_when: false
+          failed_when: root_file.rc != 0 or root_file.stdout == ''
+
+        - name: Get SHA-1 fingerprint of the captured root
+          ansible.builtin.command: "openssl x509 -in {{ root_file.stdout }} -noout -fingerprint -sha1"
+          register: root_fp_raw
+          changed_when: false
+
+        - name: Normalise fingerprints
+          ansible.builtin.set_fact:
+            root_fp: "{{ root_fp_raw.stdout.split('=')[-1] | replace(':', '') | upper | trim }}"
+            expected_fp: "{{ expected_root_sha1 | replace(':', '') | replace(' ', '') | upper | trim }}"
+
+        - name: Refuse to install an unverified root
+          ansible.builtin.fail:
+            msg: >-
+              No expected_root_sha1 given. Captured root fingerprint is {{ root_fp }}.
+              Compare it with the Windows Trusted Root store, then rerun with
+              -e expected_root_sha1={{ root_fp }} (or -e allow_unverified_root=true).
+          when:
+            - expected_fp == ''
+            - not (allow_unverified_root | bool)
+
+        - name: Verify fingerprint matches the expected Sea-Invest Root CA
+          ansible.builtin.assert:
+            that: root_fp == expected_fp
+            fail_msg: >-
+              Fingerprint mismatch! Captured {{ root_fp }}, expected {{ expected_fp }}.
+              Not installing. Something other than the Sea-Invest forward proxy may be
+              intercepting traffic.
+            success_msg: "Root CA fingerprint verified ({{ root_fp }})."
+          when: expected_fp != ''
+
+        - name: Install root CA (Debian family)
+          ansible.builtin.copy:
+            src: "{{ root_file.stdout }}"
+            dest: "/usr/local/share/ca-certificates/{{ root_ca_filename }}"
+            remote_src: true
+            owner: root
+            group: root
+            mode: "0644"
+          when: ansible_os_family == 'Debian'
+          notify: update-ca-certificates
+
+        - name: Install root CA (RedHat family)
+          ansible.builtin.copy:
+            src: "{{ root_file.stdout }}"
+            dest: "/etc/pki/ca-trust/source/anchors/{{ root_ca_filename }}"
+            remote_src: true
+            owner: root
+            group: root
+            mode: "0644"
+          when: ansible_os_family == 'RedHat'
+          notify: update-ca-trust
+
+        - name: Unsupported OS family
+          ansible.builtin.fail:
+            msg: "OS family {{ ansible_os_family }} not handled by this playbook."
+          when: ansible_os_family not in ['Debian', 'RedHat']
+
+        - name: Apply trust store update now
+          ansible.builtin.meta: flush_handlers
+
+      always:
+        - name: Remove work directory
+          ansible.builtin.file:
+            path: "{{ chain_workdir }}"
+            state: absent
+
+    - name: Verify HTTPS now validates
+      ansible.builtin.command: "curl -sS -o /dev/null https://{{ probe_host }}/"
+      register: post_check
+      changed_when: false
+      failed_when: post_check.rc != 0
