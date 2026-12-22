@@ -27,6 +27,10 @@ counts:
   description: Number of CVEs per status.
   returned: always
   type: dict
+third_party:
+  description: Installed source packages from Sury or a PPA, which cannot be judged.
+  returned: always
+  type: list
 kernel:
   description: The running kernel's package, or null when dpkg does not manage it.
   returned: always
@@ -41,6 +45,9 @@ from ansible.module_utils.basic import AnsibleModule
 # Worst first: a CVE that hits several packages counts under its first match.
 ORDER = ['update_available', 'reboot_required', 'pro_required', 'no_fix', 'unknown', 'patched', 'not_affected']
 KERNEL_BINARY = re.compile(r'^linux-(image|modules|headers|libc-dev|tools|cloud-tools|buildinfo|perf|kbuild)')
+# Sury and PPA builds have their own version line, so distro fixes say nothing about them.
+# Sury uses 8.3.6-1+ubuntu24.04.1+deb.sury.org+1 and 8.3.6-1+0~20260101.50+debian12~1.gbp0a1b2c.
+THIRD_PARTY = re.compile(r'sury|ppa|\+0~\d{8}\.\d+\+(debian|ubuntu)')
 FORMAT = '${db:Status-Abbrev}\t${Package}\t${source:Package}\t${source:Version}\t${Version}\n'
 
 
@@ -86,6 +93,8 @@ def main():
             continue
         sources.setdefault(source, set()).add(source_version)
 
+    third_party = dict((s, v) for s, v in sources.items() if any(THIRD_PARTY.search(x) for x in v))
+
     cache = {}
 
     def at_least(version, fixed):
@@ -126,7 +135,7 @@ def main():
         for source, entries in by_source.items():
             if kernel and source == kernel['source']:
                 versions, is_kernel = [kernel['version']], True
-            elif source == 'linux' and not kernel:
+            elif (source == 'linux' and not kernel) or source in third_party:
                 statuses.add('unknown')
                 continue
             else:
@@ -143,7 +152,8 @@ def main():
         counts[next((s for s in ORDER if s in statuses), 'not_affected')] += 1
 
     findings.sort(key=lambda f: (ORDER.index(f['status']), -(f['cvss'] or 0), f['cve']))
-    module.exit_json(changed=False, findings=findings, counts=counts, kernel=kernel)
+    module.exit_json(changed=False, findings=findings, counts=counts, kernel=kernel,
+                     third_party=['%s %s' % (s, v) for s in sorted(third_party) for v in sorted(third_party[s])])
 
 
 if __name__ == '__main__':
