@@ -2,7 +2,9 @@
 # Copy to cve/setup_vars.yml (ignored by Git) and fill in.
 github_repo: jurgen-turrekens/SeaInvestPlaybooks
 target_inventory: Linux servers          # existing AWX inventory
-machine_credential: Linux SSH key        # existing AWX machine credential; no root needed
+# machine_credential: Linux SSH key      # leave out when the inventory holds each host's login
+# existing_project: SeaInvest playbooks  # AWX project already linked to this repository
+# target_limit: linux                    # only check these hosts or groups
 
 # Better kept out of the file: pass these with -e @vault.yml, or as shown here
 # read them from the environment.

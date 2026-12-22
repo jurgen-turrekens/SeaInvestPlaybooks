@@ -14,26 +14,28 @@ The check is one read-only playbook, `playbook-CVE-check.yml`, that takes a CVE 
 
 ## Setup
 
-You need an existing AWX inventory and machine credential, and outbound HTTPS from AWX jobs to `github.com` and `security-tracker.debian.org`.
+You need an AWX inventory whose hosts already work with other templates, and outbound HTTPS from AWX jobs to `github.com` and `security-tracker.debian.org`. Logins stored per host in the inventory are fine; a machine credential is optional.
 
 1. **Protect `master`**: repository Settings > Rules > Rulesets. Target `master`, require a pull request, block force pushes, and leave the bypass list empty. The token in step 2 can write to this repository, and AWX runs these playbooks on your servers, many of them as root. With the ruleset, a leaked token cannot change them. The token acts as you, so a bypass for yourself would also apply to the token.
 2. **Create a token**: GitHub Settings > Developer settings > Fine-grained tokens. Allow only this repository, with *Contents: Read and write* and nothing else.
-3. **Export the root CA** if a firewall inspects TLS from the AWX nodes, and set `extra_ca_file` to that PEM file. AWX jobs run in containers that do not have the CA of the host. Skip this if the downloads are on a no-decrypt rule.
-4. **Create the AWX objects** from Linux or WSL, as an AWX administrator:
+3. **Add an AWX credential** of type *Red Hat Ansible Automation Platform* with the AWX address and an administrator login.
+4. **Add a job template** `CVE - setup`: this project, playbook `playbook-CVE-setupAWX.yml`, any inventory, the credential from step 3, and these variables:
 
-   ```bash
-   ansible-galaxy collection install awx.awx:==24.6.1
-   cp cve/setup_vars.example.yml cve/setup_vars.yml      # fill in inventory and credential
-   export CONTROLLER_HOST=https://awx.example.com CONTROLLER_USERNAME=... 
-   read -rs CONTROLLER_PASSWORD && export CONTROLLER_PASSWORD
-   read -rs CVE_GITHUB_TOKEN && export CVE_GITHUB_TOKEN
-   read -rs CVE_BOT_PASSWORD && export CVE_BOT_PASSWORD      # choose a new one
-   ansible-playbook playbook-CVE-setupAWX.yml -e @cve/setup_vars.yml
+   ```yaml
+   github_repo: jurgen-turrekens/SeaInvestPlaybooks
+   existing_project: Name of this project in AWX
+   target_inventory: Name of your inventory
+   target_limit: ""        # optional: a group or host pattern
    ```
 
-5. **Launch `CVE - sync definitions`** once. It takes about 5 minutes, then a workflow waits for your approval.
+   Add a survey with two required questions of type *Password*: `github_token` and `sync_bot_password` (choose a new one). Turn the survey on and launch the template.
+5. **Launch `CVE - sync definitions`**. It takes about 5 minutes, then a workflow waits for your approval.
 6. For the first check, launch `CVE - check hosts` yourself with a limit of one or two hosts. Approve the workflow when you are happy with the result.
-7. Set `schedule_enabled: true` and run the setup again to turn on the daily sync.
+7. To turn on the daily sync, enable `CVE - daily sync` under Schedules.
+
+Only if the sync fails with a certificate error: add the root CA of your TLS-inspecting firewall to the setup variables as `extra_ca_pem` and launch the setup again.
+
+To run the setup from a shell instead, install `awx.awx:==24.6.1`, copy `cve/setup_vars.example.yml` to `cve/setup_vars.yml`, set `CONTROLLER_HOST`, `CONTROLLER_USERNAME`, `CONTROLLER_PASSWORD`, `CVE_GITHUB_TOKEN` and `CVE_BOT_PASSWORD`, and run `ansible-playbook playbook-CVE-setupAWX.yml -e @cve/setup_vars.yml`.
 
 ## Reading the results
 
@@ -53,7 +55,7 @@ Hosts with `update_available` or `reboot_required` show as failed in AWX. Set `f
 - An approval covers one exact commit. Later pushes cannot change what was approved.
 - The sync job signs in to AWX as `cve-sync-bot`, which can start the approval workflow and nothing else. It cannot approve or run checks.
 - Host names and results stay in AWX. Nothing about your servers is published.
-- AWX does not pull new code by itself. After merging to `master`, sync the `CVE checks` project.
+- AWX runs the code on `master`, so protecting that branch (step 1) matters most.
 
 ## Limits
 
