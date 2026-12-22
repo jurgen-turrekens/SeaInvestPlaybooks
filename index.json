@@ -1,5 +1,6 @@
 {
- "critical_means": "CVSS base score >= 9.0, or rated critical by Canonical",
+ "critical_means": "CVSS base score >= 9.8 (or rated critical by Canonical when there is no score)",
+ "min_cvss": 9.8,
  "covered": {
   "ubuntu": [
    "14.04",
@@ -18,5 +19,5 @@
    "trixie"
   ]
  },
- "count": 867
+ "count": 390
 }
