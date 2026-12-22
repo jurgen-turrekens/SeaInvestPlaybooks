@@ -26,7 +26,6 @@ from cvss import CVSS3, CVSS4  # noqa: E402
 
 UBUNTU_FEED = "https://github.com/canonical/ubuntu-security-notices.git"
 DEBIAN_FEED = "https://security-tracker.debian.org/tracker/data/json"
-CRITICAL = 9.0
 
 CVE_RE = re.compile(r"CVE-\d{4}-\d{4,}")
 SOURCE_RE = re.compile(r"[a-z0-9][a-z0-9.+-]*")
@@ -70,9 +69,10 @@ def severity(record):
     return score, priority
 
 
-def is_critical(record):
+def is_critical(record, min_cvss):
+    """Canonical's own rating only decides when a CVE has no CVSS score."""
     score, priority = severity(record)
-    return score >= CRITICAL or priority == "critical"
+    return score >= min_cvss if score else priority == "critical"
 
 
 def header(raw):
@@ -133,7 +133,7 @@ def read_blobs(repo, oids):
         p.wait()
 
 
-def ubuntu(feed, workdir, cutoff, today, existing, min_records):
+def ubuntu(feed, workdir, cutoff, today, existing, min_records, min_cvss):
     """Critical CVEs published since cutoff, plus any existing one still critical."""
     repo = os.path.join(workdir, "ubuntu.git")
     log("Ubuntu: listing records")
@@ -155,7 +155,7 @@ def ubuntu(feed, workdir, cutoff, today, existing, min_records):
     found = {}
     for cve, raw in zip(wanted, read_blobs(repo, wanted.values())):
         head = header(raw)
-        if head.get("withdrawn") or not is_critical(head):
+        if head.get("withdrawn") or not is_critical(head, min_cvss):
             continue
         if cve not in existing and head["published"][:10] < cutoff.isoformat():
             continue
@@ -266,6 +266,14 @@ def open_branch(url, branch, path, env):
     return {f[:-5] for f in os.listdir(d) if CVE_RE.fullmatch(f[:-5]) and f.endswith(".json")}
 
 
+def previous_cutoff(path):
+    try:
+        with open(os.path.join(path, "index.json"), encoding="utf-8") as f:
+            return json.load(f).get("min_cvss", 9.0)
+    except FileNotFoundError:
+        return None
+
+
 def write(path, text):
     try:
         with open(path, encoding="utf-8") as f:
@@ -283,6 +291,7 @@ def main():
     ap.add_argument("--repo", required=True, help="owner/name on GitHub")
     ap.add_argument("--branch", default="cve-definitions")
     ap.add_argument("--lookback-days", type=int, default=120)
+    ap.add_argument("--min-cvss", type=float, default=9.8, help="lowest CVSS base score to include")
     ap.add_argument("--result", required=True, help="file for the machine-readable result")
     ap.add_argument("--dry-run", action="store_true", help="commit locally, do not push")
     ap.add_argument("--ubuntu-feed", default=UBUNTU_FEED)
@@ -292,6 +301,8 @@ def main():
     a = ap.parse_args()
     if not REPO_RE.fullmatch(a.repo) or a.branch in ("main", "master") or not re.fullmatch(r"[a-z0-9-]+", a.branch):
         raise SyncError("bad --repo or --branch (the sync never writes to main or master)")
+    if not 7 <= a.min_cvss <= 10:
+        raise SyncError("--min-cvss must be between 7 and 10")
     env = github_auth(os.environ.get("CVE_GITHUB_TOKEN"))
     url = a.remote_url or "https://github.com/%s.git" % a.repo
     today = dt.datetime.now(dt.timezone.utc).date()
@@ -300,14 +311,16 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         out = os.path.join(tmp, "out")
         existing = open_branch(url, a.branch, out, env)
-        found = ubuntu(a.ubuntu_feed, tmp, cutoff, today, existing, a.min_records)
+        found = ubuntu(a.ubuntu_feed, tmp, cutoff, today, existing, a.min_records, a.min_cvss)
         debian_releases = debian(a.debian_feed, found, a.min_records)
         # Only releases Canonical is still publishing for count as covered. On any
         # other release "not listed" would not mean "not affected".
         recent = (today - dt.timedelta(days=60)).isoformat()
         ubuntu_releases = sorted({r for d in found.values() if d["published"] >= recent for r in d["ubuntu"]})
         found = {c: d for c, d in found.items() if d["ubuntu"] or d["debian"]}
-        if existing and len(found) < len(existing) / 2:
+        # A sudden drop means a broken feed, unless the cut-off itself was changed.
+        same_cutoff = previous_cutoff(out) == a.min_cvss
+        if same_cutoff and existing and len(found) < len(existing) / 2:
             raise SyncError("would drop %d of %d definitions; refusing" % (len(existing) - len(found), len(existing)))
 
         added, updated = [], []
@@ -318,7 +331,8 @@ def main():
         for cve in removed:
             os.remove(os.path.join(out, "cves", cve + ".json"))
         write(os.path.join(out, "index.json"), dump(
-            {"critical_means": "CVSS base score >= 9.0, or rated critical by Canonical",
+            {"critical_means": "CVSS base score >= %s (or rated critical by Canonical when there is no score)" % a.min_cvss,
+             "min_cvss": a.min_cvss,
              "covered": {"ubuntu": ubuntu_releases, "debian": debian_releases}, "count": len(found)}))
         write(os.path.join(out, "README.md"),
               "# CVE check definitions\n\nGenerated by `playbook-CVE-sync.yml` on `master`. Do not edit by hand.\n\n"

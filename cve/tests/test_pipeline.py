@@ -68,7 +68,7 @@ class Sync(unittest.TestCase):
         self.deb.setdefault(source, {})[self.cve(n)] = {"releases": {
             r: {"status": s, "urgency": "x", **({"fixed_version": f} if f else {})} for r, (s, f) in rel.items()}}
 
-    def run_sync(self, ok=True, min_records=1):
+    def run_sync(self, ok=True, min_records=1, min_cvss=9):
         git("add", "-A", cwd=self.feed)
         git("commit", "-q", "--allow-empty", "-m", "x", cwd=self.feed)
         with open(self.tmp + "/deb.json", "w") as f:
@@ -76,7 +76,7 @@ class Sync(unittest.TestCase):
         p = subprocess.run(
             [sys.executable, CVE + "/scripts/cve_sync.py", "--repo=me/x", "--remote-url=" + self.remote,
              "--ubuntu-feed=file://" + self.feed, "--debian-feed=" + self.tmp + "/deb.json",
-             "--min-records=%d" % min_records, "--result=" + self.tmp + "/r.json"],
+             "--min-records=%d" % min_records, "--min-cvss=%s" % min_cvss, "--result=" + self.tmp + "/r.json"],
             capture_output=True, text=True, env={**os.environ, "CVE_GITHUB_TOKEN": "s3cret"})
         self.assertNotIn("s3cret", p.stdout + p.stderr)
         self.assertEqual(p.returncode == 0, ok, p.stderr)
@@ -119,6 +119,24 @@ class Sync(unittest.TestCase):
         self.debian("openssl", 1, bookworm=("mystery", None))
         self.assertIn("unknown Debian status", self.run_sync(ok=False))
 
+    def test_raising_the_cutoff_removes_lower_scores(self):
+        self.record(5, [{"type": "Ubuntu", "score": "critical"}], [affected("Ubuntu:24.04:LTS", "tar")])
+        for n in range(10, 14):
+            self.record(n, V4, [affected("Ubuntu:24.04:LTS", "vim")])  # 9.3
+        self.assertEqual(self.run_sync()["total"], 7)
+        r = self.run_sync(min_cvss=9.8)  # drops more than half, which is fine here
+        self.assertEqual((r["total"], len(r["removed"]), r["added"]), (2, 5, []))
+        self.assertEqual(self.show(5)["cvss"], None)
+
+    def test_refuses_a_sudden_drop_at_the_same_cutoff(self):
+        for n in range(10, 14):
+            self.record(n, CRIT, [affected("Ubuntu:24.04:LTS", "vim")])
+        self.run_sync()
+        for n in range(10, 14):
+            self.record(n, LOW, [affected("Ubuntu:24.04:LTS", "vim")])
+        self.record(1, LOW, [affected("Ubuntu:24.04:LTS", "openssl")])
+        self.assertIn("refusing", self.run_sync(ok=False))
+
     def test_selection_writes_one_file_per_release(self):
         self.run_sync()
         subprocess.run(["git", "clone", "-q", "-b", "cve-definitions", self.remote, self.tmp + "/d"], check=True)
@@ -160,6 +178,7 @@ class Check(unittest.TestCase):
         with mock.patch.object(mod, "AnsibleModule", Fake), \
                 mock.patch.object(mod, "os", types.SimpleNamespace(uname=lambda: ("Linux", "h", uname))):
             mod.main()
+        self.third_party = result["third_party"]
         return next(k for k, v in result["counts"].items() if v)
 
     def pkg(self, name, source, version, status="ii "):
@@ -180,6 +199,16 @@ class Check(unittest.TestCase):
         self.assertEqual(self.check([p], [("openssl", "main", "3.0.2-0ubuntu1.20")]), "unknown")
         self.assertEqual(self.check([p], [("openssl", "main", "3.0.2-0ubuntu1.17"),
                                           ("openssl", "fips-updates", "3.0.2-0ubuntu1.20+Fips1")]), "pro_required")
+
+    def test_sury_and_ppa_builds_are_not_judged(self):
+        for v in ("8.3.30-1+ubuntu24.04.1+deb.sury.org+1", "8.3.30-1+0~20261201.80+debian12~1.gbp0a1b2c", "8.3.9-1~ppa1"):
+            p = self.pkg("php8.3-cli", "php8.3", v)
+            self.assertEqual(self.check([p], [("php8.3", "main", "8.3.6-0ubuntu0.24.04.15")]), "unknown", v)
+            self.assertEqual(self.check([p], [("curl", "main", "8.0")]), "not_affected")
+            self.assertEqual(self.third_party, ["php8.3 " + v])  # listed even without a definition
+        own = self.pkg("php8.3-cli", "php8.3", "8.3.6-0ubuntu0.24.04.14")
+        self.assertEqual(self.check([own], [("php8.3", "main", "8.3.6-0ubuntu0.24.04.15")]), "update_available")
+        self.assertEqual(self.third_party, [])
 
     def ubuntu_kernel(self, abi):
         v = "6.8.0-%d.%d" % (abi, abi + 1)
