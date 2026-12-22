@@ -37,17 +37,36 @@ Only if the sync fails with a certificate error: add the root CA of your TLS-ins
 
 To run the setup from a shell instead, install `awx.awx:==24.6.1`, copy `cve/setup_vars.example.yml` to `cve/setup_vars.yml`, set `CONTROLLER_HOST`, `CONTROLLER_USERNAME`, `CONTROLLER_PASSWORD`, `CVE_GITHUB_TOKEN` and `CVE_BOT_PASSWORD`, and run `ansible-playbook playbook-CVE-setupAWX.yml -e @cve/setup_vars.yml`.
 
-## Reading the results
+## The report
 
-| Status | Meaning |
+The check ends with one report for all hosts, grouped by what someone has to do:
+
+| Heading | Meaning |
 |---|---|
-| `update_available` | A fixed package can be installed now |
-| `reboot_required` | The fixed kernel is installed but not running |
-| `pro_required` | The fix is only published for Ubuntu Pro |
-| `no_fix` | Vulnerable, and no fixed package exists yet. Shown as a number; set `show_no_fix: true` to list them |
-| could not be judged | Package from Sury or a PPA, custom or container kernel, or a FIPS build without FIPS data |
+| UPDATE | A fixed package can be installed now |
+| REBOOT | The fixed kernel is installed but not running |
+| REMOVE OR REPLACE | A vulnerable package that no repository on the host updates any more, usually left by a release upgrade |
+| NOT CHECKED | Unreachable, or a release without security data |
+| UBUNTU PRO | The fix is only published for Ubuntu Pro |
 
-Hosts with `update_available` or `reboot_required` show as failed in AWX. Set `fail_on_findings: false` in the template's variables to change that. Unreachable hosts are listed as NOT CHECKED.
+All headings except UBUNTU PRO make a host show as failed in AWX. Set `fail_on_findings: false` in the variables of `CVE - check hosts` to change that. Set `show_details: true` to list every CVE per host.
+
+### Daily mail
+
+Add this to the variables of `CVE - check hosts`:
+
+```yaml
+mail_to: team@example.com, colleague@example.com
+mail_from: awx@example.com
+mail_host: smtp.example.com
+mail_port: 25
+```
+
+Then add a daily schedule to that template, after the sync has finished. A scheduled check uses the latest definitions and does not wait for approval.
+
+Mail is encrypted when the server offers STARTTLS. For a server that needs a login, supply `CVE_SMTP_USER` and `CVE_SMTP_PASSWORD` as environment variables through a custom AWX credential type.
+
+The report lists your host names and what is wrong with them. Never publish it in this repository, which is public.
 
 ## Security design
 

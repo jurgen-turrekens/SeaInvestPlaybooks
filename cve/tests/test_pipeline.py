@@ -155,7 +155,7 @@ class Sync(unittest.TestCase):
 class Check(unittest.TestCase):
     """The host-side module, with a made-up package list but the real dpkg version comparison."""
 
-    def check(self, packages, entries, uname="6.8.0-90-generic"):
+    def check(self, packages, entries, uname="6.8.0-90-generic", gone=()):
         mod = load("cve_check", "library/cve_check.py")
         result = {}
 
@@ -164,7 +164,10 @@ class Check(unittest.TestCase):
                 self.params = {"checks": [{"cve": "CVE-2026-1", "cvss": 9.8, "entries": [
                     {"source": s, "channel": c, "fixed": f} for s, c, f in entries]}]}
 
-            def run_command(self, args, check_rc=False):
+            def run_command(self, args, check_rc=False, environ_update=None):
+                if args[0] == "apt-cache":
+                    return 0, "".join("%s:\n  Installed: x\n%s        100 /var/lib/dpkg/status\n" % (
+                        n, "" if n in gone else "        500 http://archive noble/main\n") for n in args[2:]), ""
                 if args[0] == "dpkg-query":
                     return 0, "".join("%s\t%s\t%s\t%s\t%s\n" % p for p in packages), ""
                 p = subprocess.run(args, capture_output=True, text=True)
@@ -178,7 +181,7 @@ class Check(unittest.TestCase):
         with mock.patch.object(mod, "AnsibleModule", Fake), \
                 mock.patch.object(mod, "os", types.SimpleNamespace(uname=lambda: ("Linux", "h", uname))):
             mod.main()
-        self.third_party = result["third_party"]
+        self.third_party, self.groups = result["third_party"], result["groups"]
         return next(k for k, v in result["counts"].items() if v)
 
     def pkg(self, name, source, version, status="ii "):
@@ -199,6 +202,15 @@ class Check(unittest.TestCase):
         self.assertEqual(self.check([p], [("openssl", "main", "3.0.2-0ubuntu1.20")]), "unknown")
         self.assertEqual(self.check([p], [("openssl", "main", "3.0.2-0ubuntu1.17"),
                                           ("openssl", "fips-updates", "3.0.2-0ubuntu1.20+Fips1")]), "pro_required")
+
+    def test_leftovers_of_an_older_release(self):
+        base = self.pkg("base-files", "base-files", "13")
+        old, new = self.pkg("libperl5.34", "perl", "5.34.0-3"), self.pkg("perl", "perl", "5.38.2-9")
+        fix = [("perl", "main", "5.38.2-9")]
+        self.assertEqual(self.check([base, old, new], fix, gone=["libperl5.34"]), "leftover")
+        self.assertEqual(self.groups[0]["names"], ["libperl5.34"])
+        self.assertEqual(self.check([base, old, new], fix), "update_available")
+        self.assertEqual(self.check([base, old], fix, gone=["base-files", "libperl5.34"]), "update_available")  # no lists
 
     def test_sury_and_ppa_builds_are_not_judged(self):
         for v in ("8.3.30-1+ubuntu24.04.1+deb.sury.org+1", "8.3.30-1+0~20261201.80+debian12~1.gbp0a1b2c", "8.3.9-1~ppa1"):
@@ -228,6 +240,34 @@ class Check(unittest.TestCase):
         image = [("ii ", "linux-image-6.1.0-26-amd64", "linux-signed-amd64", "6.1.112+1", "6.1.112-1")]
         self.assertEqual(self.check(image, [("linux", "main", "6.1.112-1")], "6.1.0-26-amd64"), "patched")
         self.assertEqual(self.check(image, [("linux", "main", "6.1.115-1")], "6.1.0-26-amd64"), "update_available")
+
+
+class Report(unittest.TestCase):
+    def report(self, *results):
+        return load("cve_report", "filter_plugins/cve_report.py").cve_report(list(results), checked=390, today="2026-12-22")
+
+    def host(self, name, *groups, no_fix=0, third_party=()):
+        return {"host": name, "release": "ubuntu-24.04", "result": {
+            "counts": {"no_fix": no_fix}, "third_party": list(third_party),
+            "groups": [dict(zip(("status", "package", "installed", "fixed", "cves", "names"), g)) for g in groups]}}
+
+    def test_groups_hosts_by_action(self):
+        r = self.report(
+            self.host("a", ("reboot_required", "linux", "1", "2", ["x"] * 8, [])),
+            self.host("b", ("reboot_required", "linux", "1", "2", ["x"] * 86, []), ("update_available", "perl", "1", "2", ["x"], [])),
+            self.host("c", ("leftover", "tomcat9", "9.0.43", "9.0.70", ["x"] * 5, ["tomcat9"]), no_fix=3),
+            self.host("d", no_fix=2, third_party=["php8.3 1"]),
+            {"host": "e", "release": "debian-bullseye", "result": {"skipped": True}},
+            {"host": "<f>", "release": "", "result": {}})
+        self.assertEqual(r["subject"], "CVE report: 5 of 6 hosts need attention")
+        for expected in ("b (86), a (8)", "perl to 2 (1 CVE)", "tomcat9 9.0.43 (5 CVEs): tomcat9",
+                         "debian-bullseye has no security data", "Not reachable (1 host)", "update them separately: d."):
+            self.assertIn(expected, r["text"])
+        self.assertIn("&lt;f&gt;", r["html"])
+        self.assertNotIn("<f>", r["html"])
+
+    def test_all_ok(self):
+        self.assertEqual(self.report(self.host("a"))["subject"], "CVE report: all 1 hosts OK")
 
 
 if __name__ == "__main__":

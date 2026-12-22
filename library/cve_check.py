@@ -19,6 +19,10 @@ options:
 '''
 
 RETURN = r'''
+groups:
+  description: Findings combined per package, installed version and status, with the version that fixes them all.
+  returned: always
+  type: list
 findings:
   description: One item per vulnerable package and CVE.
   returned: always
@@ -43,7 +47,7 @@ import re
 from ansible.module_utils.basic import AnsibleModule
 
 # Worst first: a CVE that hits several packages counts under its first match.
-ORDER = ['update_available', 'reboot_required', 'pro_required', 'no_fix', 'unknown', 'patched', 'not_affected']
+ORDER = ['update_available', 'reboot_required', 'leftover', 'pro_required', 'no_fix', 'unknown', 'patched', 'not_affected']
 KERNEL_BINARY = re.compile(r'^linux-(image|modules|headers|libc-dev|tools|cloud-tools|buildinfo|perf|kbuild)')
 # Sury and PPA builds have their own version line, so distro fixes say nothing about them.
 # Sury uses 8.3.6-1+ubuntu24.04.1+deb.sury.org+1 and 8.3.6-1+0~20260101.50+debian12~1.gbp0a1b2c.
@@ -85,15 +89,15 @@ def main():
             kernel = dict(source=kernel_source(source), version=version, release=release)
             break
     kernel_installed = set()
-    sources = {}
+    sources = {}  # source package -> version -> installed binary packages
     for name, (source, source_version, version) in packages.items():
         if KERNEL_BINARY.match(name) and source.startswith('linux'):
             if kernel and name.startswith('linux-image-') and kernel_source(source) == kernel['source']:
                 kernel_installed.add(version)
             continue
-        sources.setdefault(source, set()).add(source_version)
+        sources.setdefault(source, {}).setdefault(source_version, []).append(name)
 
-    third_party = dict((s, v) for s, v in sources.items() if any(THIRD_PARTY.search(x) for x in v))
+    third_party = dict((s, sorted(v)) for s, v in sources.items() if any(THIRD_PARTY.search(x) for x in v))
 
     cache = {}
 
@@ -125,6 +129,28 @@ def main():
             return 'pro_required', fixes[0]['fixed']
         return 'no_fix', None
 
+    def without_repository(names):
+        """Installed packages that no configured repository offers, such as those left by a release upgrade."""
+        rc, out, dummy = module.run_command(['apt-cache', 'policy'] + names, environ_update=dict(LC_ALL='C'))
+        offered, current = set(), None
+        for line in out.splitlines() if rc == 0 else []:
+            if line and not line[0].isspace():
+                current = line.rstrip(':')
+            elif re.match(r'^\s+-?\d+ (?!/var/lib/dpkg/status)\S+', line):
+                offered.add(current)
+        return [n for n in names if n not in offered]
+
+    # Without package lists every package would look abandoned.
+    apt_usable = 'base-files' in packages and not without_repository(['base-files'])
+    abandoned = {}
+
+    def is_leftover(source, version):
+        key = (source, version)
+        if key not in abandoned:
+            names = sorted(sources[source][version])
+            abandoned[key] = without_repository(names) if apt_usable else []
+        return bool(abandoned[key])
+
     findings = []
     counts = dict((s, 0) for s in ORDER)
     for check in module.params['checks']:
@@ -145,6 +171,8 @@ def main():
                 if is_kernel and status in ('update_available', 'pro_required') and \
                         any(at_least(v, fixed) for v in kernel_installed):
                     status = 'reboot_required'
+                if not is_kernel and status == 'update_available' and is_leftover(source, version):
+                    status = 'leftover'
                 statuses.add(status)
                 if status not in ('patched',):
                     findings.append(dict(cve=check['cve'], cvss=check.get('cvss'), package=source,
@@ -152,8 +180,18 @@ def main():
         counts[next((s for s in ORDER if s in statuses), 'not_affected')] += 1
 
     findings.sort(key=lambda f: (ORDER.index(f['status']), -(f['cvss'] or 0), f['cve']))
-    module.exit_json(changed=False, findings=findings, counts=counts, kernel=kernel,
-                     third_party=['%s %s' % (s, v) for s in sorted(third_party) for v in sorted(third_party[s])])
+    groups = {}
+    for f in findings:
+        g = groups.setdefault((f['status'], f['package'], f['installed']), dict(
+            status=f['status'], package=f['package'], installed=f['installed'], fixed=f['fixed'], cves=[],
+            names=abandoned.get((f['package'], f['installed']), []) if f['status'] == 'leftover' else []))
+        g['cves'].append(f['cve'])
+        if f['fixed'] and not at_least(g['fixed'], f['fixed']):
+            g['fixed'] = f['fixed']
+    groups = sorted(groups.values(), key=lambda g: (ORDER.index(g['status']), g['package'], g['installed']))
+
+    module.exit_json(changed=False, groups=groups, findings=findings, counts=counts, kernel=kernel,
+                     third_party=['%s %s' % (s, v) for s in sorted(third_party) for v in third_party[s]])
 
 
 if __name__ == '__main__':
