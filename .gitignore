@@ -1,0 +1,7 @@
+cve/setup_vars.yml
+__pycache__/
+*.pyc
+
+# Defender onboarding packages hold tenant data: never commit them
+*OnboardingPackage*.zip
+MicrosoftDefenderATPOnboarding*.py
