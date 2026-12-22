@@ -266,6 +266,25 @@ class Report(unittest.TestCase):
         self.assertIn("&lt;f&gt;", r["html"])
         self.assertNotIn("<f>", r["html"])
 
+    def test_teams_card(self):
+        teams = load("teams_report", "cve/scripts/teams_report.py")
+        small = self.report(self.host("a", ("reboot_required", "linux", "1", "2", ["x"], [])))
+        card = json.loads(teams.payload(small))["attachments"][0]["content"]
+        self.assertEqual(card["body"][0]["text"], small["subject"])
+        self.assertIn("a (1)", json.dumps(card))
+        big = self.report(*[self.host("server-with-a-long-name-%04d" % i, ("reboot_required", "linux", "1", "2", ["x"], []))
+                            for i in range(2000)])
+        data = teams.payload(big)
+        self.assertLessEqual(len(data), teams.LIMIT)
+        self.assertIn(b"more", data)
+
+    def test_teams_address_must_be_microsofts(self):
+        for url in ("", "https://evil.example/x", "http://a.logic.azure.com/x", "https://a.logic.azure.com.evil.example/x"):
+            p = subprocess.run([sys.executable, CVE + "/scripts/teams_report.py"], input="{}", capture_output=True, text=True,
+                               env={**os.environ, "CVE_TEAMS_WEBHOOK": url})
+            self.assertEqual(p.returncode, 1)
+            self.assertIn("not a Teams Workflows webhook", p.stderr)
+
     def test_all_ok(self):
         self.assertEqual(self.report(self.host("a"))["subject"], "CVE report: all 1 hosts OK")
 

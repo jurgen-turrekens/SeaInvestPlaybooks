@@ -51,6 +51,31 @@ The check ends with one report for all hosts, grouped by what someone has to do:
 
 All headings except UBUNTU PRO make a host show as failed in AWX. Set `fail_on_findings: false` in the variables of `CVE - check hosts` to change that. Set `show_details: true` to list every CVE per host.
 
+### Daily post in Teams
+
+1. In Teams, open the Workflows app and create a workflow from the template *Send webhook alerts to a chat*. For your own chat, edit the workflow's *Post card* action: post as *Flow bot*, in *Chat with Flow bot*, with yourself as recipient. Copy the webhook address and treat it as a password.
+2. In AWX, add a credential type `CVE Teams webhook`:
+
+   ```yaml
+   # Input configuration
+   fields:
+     - id: url
+       type: string
+       label: Webhook address
+       secret: true
+   required: [url]
+   ```
+
+   ```yaml
+   # Injector configuration
+   env:
+     CVE_TEAMS_WEBHOOK: '{{ url }}'
+   ```
+3. Add a credential of that type with the address, and attach it to `CVE - check hosts`.
+4. Add a daily schedule to that template, after the sync has finished. A scheduled check uses the latest definitions and does not wait for approval.
+
+Every run of the template then posts the report. AWX jobs need outbound HTTPS to the host in the webhook address.
+
 ### Daily mail
 
 Add this to the variables of `CVE - check hosts`:

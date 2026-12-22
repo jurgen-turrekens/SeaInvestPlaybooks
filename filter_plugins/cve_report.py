@@ -94,7 +94,7 @@ def cve_report(results, checked=0, title='CVE report', today=None):
         body.append('</ul>')
     text += notes
     body.append('<p style="color:#555">%s</p>' % '<br>'.join(html.escape(n) for n in notes))
-    return {'subject': subject, 'text': '\n'.join(text),
+    return {'subject': subject, 'sections': sections, 'notes': notes, 'text': '\n'.join(text),
             'html': '<div style="font-family:Segoe UI,Arial,sans-serif;font-size:14px">%s</div>' % ''.join(body)}
 
 
